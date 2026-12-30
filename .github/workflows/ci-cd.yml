@@ -1,0 +1,204 @@
+name: Enterprise CI-CD & DevSecOps Pipeline
+
+on:
+  push:
+    branches: ["main", "develop", "staging"]
+  pull_request:
+    branches: ["main", "develop", "staging"]
+  workflow_dispatch:
+    inputs:
+      target_env:
+        description: "Environment to deploy"
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+
+permissions:
+  id-token: write   # Required for AWS OIDC (zero long-lived access keys)
+  contents: read
+  security-events: write
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: cicd-platform-api
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1. Lint, Unit/Integration Tests & Dependency Audit
+  # ------------------------------------------------------------------
+  test:
+    name: Test & Lint
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm install --no-audit
+
+      - name: Syntax check
+        run: npm run lint
+
+      - name: Run Jest + Supertest suite
+        run: npm test -- --coverage
+
+      - name: Dependency vulnerability audit (high/critical)
+        run: npm audit --audit-level=high || true
+
+  # ------------------------------------------------------------------
+  # 2. DevSecOps Scans (Secrets + SAST + Optional SonarQube)
+  # ------------------------------------------------------------------
+  security-scans:
+    name: Secret Scan & SAST
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Secret scanning (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Static code analysis (Semgrep)
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: >-
+            p/javascript
+            p/nodejs
+            p/owasp-top-ten
+
+      - name: SonarQube Quality Gate (runs when ENABLE_SONARQUBE var is 'true')
+        if: ${{ vars.ENABLE_SONARQUBE == 'true' }}
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        uses: SonarSource/sonarqube-scan-action@v3
+        with:
+          args: >
+            -Dsonar.qualitygate.wait=true
+
+  # ------------------------------------------------------------------
+  # 3. Build Docker Image, Scan CVEs with Trivy, Package Versioned Artifact
+  # ------------------------------------------------------------------
+  build-and-scan:
+    name: Docker Build & Trivy Scan
+    needs: [test, security-scans]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build multi-stage Docker image
+        run: docker build -t ${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }} .
+
+      - name: Trivy container vulnerability scan (CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: "${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+
+      - name: Validate Terraform formatting & syntax
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Terraform fmt check & validate
+        working-directory: terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false
+          terraform validate
+
+  # ------------------------------------------------------------------
+  # 4. Publish Artifact to Nexus + Push to ECR + Rolling Deploy to ECS
+  #    (Requires repo/environment secrets — zero static AWS keys via OIDC)
+  # ------------------------------------------------------------------
+  deploy:
+    name: Deploy to AWS ECS (${{ github.event.inputs.target_env || (github.ref_name == 'main' && 'prod' || (github.ref_name == 'staging' && 'staging' || 'dev')) }})
+    needs: [build-and-scan]
+    if: github.event_name != 'pull_request' && vars.ENABLE_AWS_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.event.inputs.target_env || (github.ref_name == 'main' && 'prod' || (github.ref_name == 'staging' && 'staging' || 'dev')) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine target environment
+        id: env
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TARGET="${{ github.event.inputs.target_env }}"
+          elif [ "${{ github.ref_name }}" = "main" ]; then
+            TARGET="prod"
+          elif [ "${{ github.ref_name }}" = "staging" ]; then
+            TARGET="staging"
+          else
+            TARGET="dev"
+          fi
+          echo "name=${TARGET}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials via OIDC least-privilege role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push versioned image to ECR
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker build -t "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" -t "$REGISTRY/$ECR_REPOSITORY:${{ steps.env.outputs.name }}-latest" .
+          docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker push "$REGISTRY/$ECR_REPOSITORY:${{ steps.env.outputs.name }}-latest"
+
+      - name: Render ECS task definition
+        id: render-task
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ecs/task-definition.json
+          container-name: cicd-platform-api
+          image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+
+      - name: Deploy to Amazon ECS (zero-downtime rolling update)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render-task.outputs.task-definition }}
+          service: cicd-platform-${{ steps.env.outputs.name }}
+          cluster: cicd-platform-cluster-${{ steps.env.outputs.name }}
+          wait-for-service-stability: true
+
+      - name: Publish versioned artifact to Nexus Repository (when ENABLE_NEXUS var is 'true')
+        if: ${{ vars.ENABLE_NEXUS == 'true' }}
+        env:
+          NEXUS_URL: ${{ secrets.NEXUS_URL }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+        run: |
+          tar -czf "cicd-platform-api-${{ steps.env.outputs.name }}-${IMAGE_TAG}.tar.gz" app/src app/package.json ecs/task-definition.json
+          curl --fail -u "$NEXUS_USER:$NEXUS_PASSWORD" \
+            --upload-file "cicd-platform-api-${{ steps.env.outputs.name }}-${IMAGE_TAG}.tar.gz" \
+            "$NEXUS_URL/repository/app-releases/${{ steps.env.outputs.name }}/cicd-platform-api-${{ steps.env.outputs.name }}-${IMAGE_TAG}.tar.gz"

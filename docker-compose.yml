@@ -1,0 +1,45 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cicd-platform-api
+    environment:
+      APP_ENV: dev
+      APP_VERSION: 1.0.0
+      GIT_SHA: local-compose
+      PORT: 8080
+    ports:
+      - "8080:8080"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  # Optional local DevSecOps tools: run with `docker compose --profile quality up -d`
+  sonarqube:
+    image: sonarqube:lts-community
+    profiles: ["quality"]
+    ports:
+      - "9000:9000"
+    environment:
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+    volumes:
+      - sonarqube_data:/opt/sonarqube/data
+
+  nexus:
+    image: sonatype/nexus3:latest
+    profiles: ["quality"]
+    ports:
+      - "8081:8081"
+    volumes:
+      - nexus_data:/nexus-data
+
+volumes:
+  sonarqube_data:
+  nexus_data:

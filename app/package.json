@@ -1,0 +1,22 @@
+{
+  "name": "devops-cicd-sample-service",
+  "version": "1.0.0",
+  "description": "Production-ready containerized Node.js microservice for the Enterprise CI/CD & DevSecOps Platform",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "jest --runInBand --forceExit",
+    "lint": "node --check src/index.js src/app.js src/metrics.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "helmet": "^8.0.0"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0",
+    "supertest": "^7.0.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

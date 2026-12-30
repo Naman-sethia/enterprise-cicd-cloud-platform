@@ -1,0 +1,12 @@
+.git
+.github
+terraform
+ecs
+scripts
+nexus
+**/node_modules
+**/coverage
+*.log
+*.env
+.env*
+README.md
